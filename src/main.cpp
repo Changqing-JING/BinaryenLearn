@@ -2,63 +2,69 @@
 #include <fstream>
 #include <vector>
 
-// "hello world" type example: create a function that adds two i32s and returns
-// the result
+// Example: call an imported function that returns (i32, i32, i32),
+// then add all three values and return the sum.
 
 int main() {
   BinaryenModuleRef module = BinaryenModuleCreate();
-  const char *segmentNames[] = {"0"};
-  const char *segmentDatas[] = {"hello, world"};
-  bool segmentPassives[] = {false};
-  BinaryenExpressionRef segmentOffsets[] = {
-      BinaryenConst(module, BinaryenLiteralInt32(14))};
-  BinaryenIndex segmentSizes[] = {12};
-  BinaryenSetMemory(module, 1, 256, "mem", segmentNames, segmentDatas,
-                    segmentPassives, segmentOffsets, segmentSizes, 1, false, 0,
-                    "0");
 
-  BinaryenAddDataSegment(module, "seg", "0", false,
-                         BinaryenConst(module, BinaryenLiteralInt32(0)),
-                         "data segment 3", 14);
+  // Enable the WebAssembly multi-value proposal
+  BinaryenModuleSetFeatures(module, BinaryenFeatureMultivalue());
 
-  // Create a function type for  i32 (i32, i32)
-  BinaryenType ii[2] = {BinaryenTypeInt32(), BinaryenTypeInt32()};
-  BinaryenType params = BinaryenTypeCreate(ii, 0);
-  BinaryenType results = BinaryenTypeNone();
+  BinaryenType i32 = BinaryenTypeInt32();
 
-  // Get the 0 and 1 arguments, and add them
-  BinaryenExpressionRef x = BinaryenLocalGet(module, 0, BinaryenTypeInt32()),
-                        y = BinaryenLocalGet(module, 1, BinaryenTypeInt32());
-  BinaryenExpressionRef add = BinaryenBinary(module, BinaryenAddInt32(), x, y);
+  // Build the multi-value return type: (i32, i32, i32)
+  BinaryenType triple[3] = {i32, i32, i32};
+  BinaryenType tripleI32 = BinaryenTypeCreate(triple, 3);
 
-  BinaryenExpressionRef c = BinaryenConst(module, BinaryenLiteralInt32(14));
+  // Register the import: env.get_values() -> (i32, i32, i32)
+  BinaryenAddFunctionImport(module, "get_values", "env", "get_values",
+                            BinaryenTypeNone(), tripleI32);
+
+  // --- Build the function body ---
+
+  // 1. Call get_values and store the tuple result in local 0
   BinaryenExpressionRef call =
-      BinaryenCall(module, "log", &c, 1, BinaryenTypeNone());
+      BinaryenCall(module, "get_values", NULL, 0, tripleI32);
+  BinaryenExpressionRef setLocal = BinaryenLocalSet(module, 0, call);
 
-  BinaryenFunctionRef adder =
-      BinaryenAddFunction(module, "_start", params, results, NULL, 0, call);
+  // 2. Extract each i32 from local 0
+  BinaryenExpressionRef v0 = BinaryenTupleExtract(
+      module, BinaryenLocalGet(module, 0, tripleI32), 0);
+  BinaryenExpressionRef v1 = BinaryenTupleExtract(
+      module, BinaryenLocalGet(module, 0, tripleI32), 1);
+  BinaryenExpressionRef v2 = BinaryenTupleExtract(
+      module, BinaryenLocalGet(module, 0, tripleI32), 2);
 
-  BinaryenType i[2] = {BinaryenTypeInt32()};
-  BinaryenType params1 = BinaryenTypeCreate(i, 1);
-  BinaryenType resultsVoid = BinaryenTypeNone();
-  BinaryenAddFunctionImport(module, "log", "env", "log", params1, resultsVoid);
+  // 3. Add all three: (v0 + v1) + v2
+  BinaryenExpressionRef sum = BinaryenBinary(
+      module, BinaryenAddInt32(),
+      BinaryenBinary(module, BinaryenAddInt32(), v0, v1), v2);
 
-  BinaryenAddFunctionExport(module, "_start", "_start");
+  // 4. Block: execute setLocal then return sum
+  BinaryenExpressionRef bodyExprs[2] = {setLocal, sum};
+  BinaryenExpressionRef body =
+      BinaryenBlock(module, NULL, bodyExprs, 2, i32);
 
-  std::vector<char> wasm;
-  wasm.resize(4096);
+  // Function: () -> i32, with one tuple-typed local to hold the call result
+  BinaryenType localTypes[1] = {tripleI32};
+  BinaryenAddFunction(module, "add_imported_values", BinaryenTypeNone(), i32,
+                      localTypes, 1, body);
+
+  BinaryenAddFunctionExport(module, "add_imported_values",
+                            "add_imported_values");
+
+  BinaryenModuleValidate(module);
+  BinaryenModulePrint(module);
+
+  // Write the wasm binary
+  std::vector<char> wasm(65536);
   size_t wasm_size = BinaryenModuleWrite(module, wasm.data(), wasm.size());
 
-  // Save the wasm binary to a file
   std::ofstream outFile("build/test.wasm", std::ios::binary);
   outFile.write(wasm.data(), wasm_size);
   outFile.close();
 
-  // Print it out
-  BinaryenModulePrint(module);
-
-  // Clean up the module, which owns all the objects we created above
   BinaryenModuleDispose(module);
-
   return 0;
 }
